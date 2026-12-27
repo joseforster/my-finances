@@ -3,28 +3,71 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
+// ---------- Configuração ----------
 const PORT = process.env.PORT || 8080;
 const PASSWORD = process.env.PASSWORD || '';
-const FILE = path.join(__dirname, 'data', 'data.json');
+const DATA_FILE = path.join(__dirname, 'data', 'data.json');
 // Só estes arquivos podem ser acessados pelo navegador
-const PAGES = { '/': ['index.html', 'text/html'], '/style.css': ['style.css', 'text/css'], '/app.js': ['app.js', 'text/javascript'] };
+const PUBLIC_FILES = {
+  '/': ['index.html', 'text/html'],
+  '/style.css': ['style.css', 'text/css'],
+  '/app.js': ['app.js', 'text/javascript']
+};
+const SESSION_DAYS = 30;
+const MAX_FAILED_LOGINS_PER_MINUTE = 10;
+const MAX_LOGIN_BODY_SIZE = 1e4;
+const MAX_DATA_BODY_SIZE = 1e6;
 
 if (!PASSWORD) {
   console.error('Defina a senha na variável PASSWORD');
   process.exit(1);
 }
 
+// ---------- Sessão e senha ----------
 // O cookie é "validade.assinatura": só quem sabe a senha consegue criar um
 const sign = text => crypto.createHmac('sha256', PASSWORD).update(text).digest('hex');
-const same = (a, b) => crypto.timingSafeEqual(Buffer.from(sign(a)), Buffer.from(sign(b)));
-const loggedIn = req => {
-  const [, expires, signature] = /(?:^|; )session=(\d+)\.([a-f0-9]+)/.exec(req.headers.cookie || '') || [];
-  return expires > Date.now() && same(signature, sign(expires));
-};
-let failures = 0; // no máximo 10 senhas erradas por minuto
-setInterval(() => failures = 0, 60000).unref();
+// Comparação em tempo constante, para não dar pistas sobre a senha
+const isSameSecret = (first, second) =>
+  crypto.timingSafeEqual(Buffer.from(sign(first)), Buffer.from(sign(second)));
 
-const loginPage = message => `<!doctype html><html lang="pt-BR"><meta charset="utf-8">
+function isLoggedIn(request) {
+  const match = /(?:^|; )session=(\d+)\.([a-f0-9]+)/.exec(request.headers.cookie || '');
+  if (!match) return false;
+  const [, expiresAt, signature] = match;
+  return Number(expiresAt) > Date.now() && isSameSecret(signature, sign(expiresAt));
+}
+
+function createSessionCookie() {
+  const maxAgeSeconds = SESSION_DAYS * 24 * 60 * 60;
+  const expiresAt = String(Date.now() + maxAgeSeconds * 1000);
+  return `session=${expiresAt}.${sign(expiresAt)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}`;
+}
+
+let failedLogins = 0;
+setInterval(() => failedLogins = 0, 60000).unref();
+
+// ---------- Arquivo de dados ----------
+fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
+
+function readData() {
+  return fs.existsSync(DATA_FILE) ? JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) : {};
+}
+
+// Junta as alterações com o que já está salvo, ano por ano
+function saveChanges(changesByYear) {
+  const data = readData();
+  for (const [year, values] of Object.entries(changesByYear)) {
+    if (!/^\d{4}$/.test(year)) continue;
+    data[year] = { ...data[year], ...values };
+  }
+  // Grava em um temporário e renomeia: o arquivo nunca fica pela metade
+  const temporaryFile = DATA_FILE + '.tmp';
+  fs.writeFileSync(temporaryFile, JSON.stringify(data, null, 1));
+  fs.renameSync(temporaryFile, DATA_FILE);
+}
+
+// ---------- Página de login ----------
+const loginPage = errorMessage => `<!doctype html><html lang="pt-BR"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Finanças</title>
 <style>
 :root{color-scheme:light dark;--bg:#eef1f7;--card:#fff;--ink:#1b2430;--mute:#687385;--line:#d9dee7}
@@ -45,70 +88,88 @@ button:hover{background:#345ba5}
 <div class="logo" aria-hidden="true"><i style="height:24px;background:#2e9e6b"></i><i style="height:40px;background:#d9682b"></i><i style="height:32px;background:#f2c200"></i></div>
 <h1>Finanças</h1><p>Digite a senha para entrar</p>
 <input type="password" name="password" placeholder="Senha" aria-label="Senha" autocomplete="current-password" required autofocus>
-<button>Entrar</button><div role="alert">${message}</div></form></html>`;
+<button>Entrar</button><div role="alert">${errorMessage}</div></form></html>`;
 
-fs.mkdirSync(path.dirname(FILE), { recursive: true });
-const read = () => fs.existsSync(FILE) ? JSON.parse(fs.readFileSync(FILE, 'utf8')) : {};
-
-function write(changes) {
-  const data = read();
-  for (const [year, values] of Object.entries(changes)) {
-    if (!/^\d{4}$/.test(year)) continue;
-    data[year] = { ...data[year], ...values };
-  }
-  fs.writeFileSync(FILE + '.tmp', JSON.stringify(data, null, 1));
-  fs.renameSync(FILE + '.tmp', FILE); // nunca deixa o arquivo pela metade
+// ---------- Requisições e respostas ----------
+function sendResponse(response, status, contentType, body = '', headers = {}) {
+  response.writeHead(status, { 'Content-Type': contentType + '; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
+  response.end(body);
 }
 
-http.createServer((req, res) => {
-  const reply = (status, type, body = '', headers = {}) => {
-    res.writeHead(status, { 'Content-Type': type + '; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
-    res.end(body);
-  };
+// Lê o corpo da requisição e derruba a conexão se passar do limite
+function readBody(request, maxSize, onComplete) {
+  let body = '';
+  request.setEncoding('utf8');
+  request.on('data', chunk => {
+    body += chunk;
+    if (body.length > maxSize) request.destroy();
+  });
+  request.on('end', () => onComplete(body));
+}
 
-  if (req.url === '/login' && req.method === 'POST') {
-    let body = '';
-    req.on('data', chunk => { body += chunk; if (body.length > 1e4) req.destroy(); });
-    req.on('end', () => {
-      if (failures >= 10) return reply(429, 'text/html', loginPage('Muitas tentativas. Espere um minuto.'));
-      if (!same(new URLSearchParams(body).get('password') || '', PASSWORD)) {
-        failures++;
-        return reply(401, 'text/html', loginPage('Senha incorreta'));
-      }
-      const expires = String(Date.now() + 30 * 864e5); // 30 dias
-      reply(303, 'text/plain', '', { Location: '/',
-        'Set-Cookie': `session=${expires}.${sign(expires)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000` });
-    });
-    return;
-  }
+function handleLogin(request, response) {
+  readBody(request, MAX_LOGIN_BODY_SIZE, body => {
+    if (failedLogins >= MAX_FAILED_LOGINS_PER_MINUTE)
+      return sendResponse(response, 429, 'text/html', loginPage('Muitas tentativas. Espere um minuto.'));
 
-  if (!loggedIn(req))
-    return req.url.startsWith('/api/')
-      ? reply(401, 'text/plain', 'Faça login')
-      : reply(200, 'text/html', loginPage(''));
-
-  try {
-    if (req.url === '/api/data' && req.method === 'GET')
-      return reply(200, 'application/json', JSON.stringify(read()));
-
-    if (req.url === '/api/data' && req.method === 'PATCH' && req.headers['content-type'] === 'application/json') {
-      let body = '';
-      req.setEncoding('utf8');
-      req.on('data', chunk => { body += chunk; if (body.length > 1e6) req.destroy(); });
-      req.on('end', () => {
-        try { write(JSON.parse(body)); reply(204, 'text/plain'); }
-        catch (e) { console.error(e); reply(500, 'text/plain', 'Erro ao salvar'); }
-      });
-      return;
+    const typedPassword = new URLSearchParams(body).get('password') || '';
+    if (!isSameSecret(typedPassword, PASSWORD)) {
+      failedLogins++;
+      return sendResponse(response, 401, 'text/html', loginPage('Senha incorreta'));
     }
+    sendResponse(response, 303, 'text/plain', '', { Location: '/', 'Set-Cookie': createSessionCookie() });
+  });
+}
 
-    const page = PAGES[req.url.split('?')[0]];
-    if (req.method === 'GET' && page)
-      return reply(200, page[1], fs.readFileSync(path.join(__dirname, page[0])));
+function handleSaveData(request, response) {
+  readBody(request, MAX_DATA_BODY_SIZE, body => {
+    try {
+      saveChanges(JSON.parse(body));
+      sendResponse(response, 204, 'text/plain');
+    } catch (error) {
+      console.error(error);
+      sendResponse(response, 500, 'text/plain', 'Erro ao salvar');
+    }
+  });
+}
 
-    reply(404, 'text/plain', 'Não encontrado');
-  } catch (e) {
-    console.error(e);
-    reply(500, 'text/plain', 'Erro no servidor');
+function sendPublicFile(response, [fileName, contentType]) {
+  sendResponse(response, 200, contentType, fs.readFileSync(path.join(__dirname, fileName)));
+}
+
+function handleRequest(request, response) {
+  const { method, url } = request;
+
+  // Rotas que não exigem login
+  if (url === '/login' && method === 'POST') return handleLogin(request, response);
+
+  if (!isLoggedIn(request)) {
+    if (url.startsWith('/api/')) return sendResponse(response, 401, 'text/plain', 'Faça login');
+    return sendResponse(response, 200, 'text/html', loginPage(''));
   }
-}).listen(PORT, () => console.log(`Finanças em http://localhost:${PORT}`));
+
+  // Rotas protegidas
+  if (url === '/api/data' && method === 'GET')
+    return sendResponse(response, 200, 'application/json', JSON.stringify(readData()));
+
+  // Exigir JSON impede que outros sites enviem dados em seu nome
+  if (url === '/api/data' && method === 'PATCH' && request.headers['content-type'] === 'application/json')
+    return handleSaveData(request, response);
+
+  const publicFile = PUBLIC_FILES[url.split('?')[0]];
+  if (method === 'GET' && publicFile) return sendPublicFile(response, publicFile);
+
+  sendResponse(response, 404, 'text/plain', 'Não encontrado');
+}
+
+// ---------- Início ----------
+const server = http.createServer((request, response) => {
+  try {
+    handleRequest(request, response);
+  } catch (error) {
+    console.error(error);
+    sendResponse(response, 500, 'text/plain', 'Erro no servidor');
+  }
+});
+
+server.listen(PORT, () => console.log(`Finanças em http://localhost:${PORT}`));

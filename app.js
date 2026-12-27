@@ -1,353 +1,508 @@
-const MONTHS = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
-const FIXED = [['fin','Financiamento','bill'],['cond','Condomínio','bill'],['luz','Luz','bill'],['iptu','IPTU','bill']];
-const FLOW = [['pix','PIX','bill'],['cc','Cartão de Crédito','bill'],['res','Investimentos','saving'],
-  ['salario','Salário','income'],['extra','Renda extra','income'],['reemb','Reembolso','income']];
-// Linhas antigas, usadas só para converter os dados já digitados
-const BANKS = [['nur','Nubank Reserva'],['nui','Nubank Invest.'],['xp','XP Invest'],['itau','Itaú'],['caixa','Caixa']];
-const KEY = 'financas-v1';
+// ---------- Configuração ----------
+const MONTH_NAMES = ['Janeiro','Fevereiro','Março','Abril','Maio','Junho','Julho','Agosto','Setembro','Outubro','Novembro','Dezembro'];
+const MONTH_SHORT = MONTH_NAMES.map(name => name.slice(0, 3));
 
+// [chave salva no data.json, nome na tela, tipo (define a cor)]
+const FIXED_BILLS = [['fin','Financiamento','bill'], ['cond','Condomínio','bill'], ['luz','Luz','bill'], ['iptu','IPTU','bill']];
+const CARD_AND_PIX = [['pix','PIX','bill'], ['cc','Cartão de Crédito','bill']];
+const INVESTMENT = ['res','Investimentos','saving'];
+const INCOMES = [['salario','Salário','income'], ['extra','Renda extra','income'], ['reemb','Reembolso','income']];
+const NET_WORTH = ['pat','Patrimônio'];
+const MONTHLY_ROWS = [...FIXED_BILLS, ...CARD_AND_PIX, INVESTMENT, ...INCOMES];
+
+const SETTINGS_YEAR = '0000';          // os campos da previsão são salvos neste "ano"
+const SETTING_FIELDS = ['saving', 'rate'];
+const MILESTONES = [[3e5, '300 mil'], [5e5, '500 mil'], [1e6, '1 milhão']];
+const FINAL_GOAL = 1e6;
+const EMERGENCY_MONTHS = 12;
+const DEFAULT_YEARLY_RATE = 5;         // usado na independência financeira se o campo estiver vazio
+const MAX_FORECAST_MONTHS = 1200;      // 100 anos
+
+// ---------- Estado ----------
 const $ = id => document.getElementById(id);
 const today = new Date();
-let data = {};
-let pending = {}; // alterações ainda não enviadas ao servidor
-let sending = false, timer;
+let data = {};                         // { ano: { chave + índice do mês: valor digitado } }
+let pendingChanges = {};               // alterações ainda não enviadas ao servidor
+let isSending = false;
+let saveTimer;
 
+// ---------- Números e formatação ----------
 // Aceita "1.234,56", "1234.56" e somas como "50+30,5"
-const num = s => String(s || '').replace(/[R$\s]/g, '').split(/(?=[+-])/).reduce((total, p) => {
-  if (p.includes(',') || /^[+-]?\d{1,3}(\.\d{3})+$/.test(p)) p = p.replace(/\./g, '').replace(',', '.');
-  return total + (parseFloat(p) || 0);
-}, 0);
-const brl = v => v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
-const fmt = s => s ? num(s).toLocaleString('pt-BR', { minimumFractionDigits: 2 }) : '';
-const pct = (a, b) => b ? (a / b).toLocaleString('pt-BR', { style: 'percent', maximumFractionDigits: 1 }) : '-';
-const share = (a, b) => b ? ` <small class="share">(${pct(a, b)})</small>` : '';
-const sum = a => a.reduce((x, y) => x + y, 0);
-const avg = a => a.length ? sum(a) / a.length : 0;
-const get = (key, m, year = $('year').value) => data[year]?.[key + m] || '';
-function set(key, m, value) {
-  const year = $('year').value;
-  (data[year] ??= {})[key + m] = value;
-  (pending[year] ??= {})[key + m] = value;
+function parseNumber(text) {
+  const terms = String(text || '').replace(/[R$\s]/g, '').split(/(?=[+-])/);
+  return terms.reduce((total, term) => {
+    const isBrazilianFormat = term.includes(',') || /^[+-]?\d{1,3}(\.\d{3})+$/.test(term);
+    const normalized = isBrazilianFormat ? term.replace(/\./g, '').replace(',', '.') : term;
+    return total + (parseFloat(normalized) || 0);
+  }, 0);
+}
+const formatMoney = value => value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+const formatInput = text => text ? parseNumber(text).toLocaleString('pt-BR', { minimumFractionDigits: 2 }) : '';
+const formatPercent = (part, whole) =>
+  whole ? (part / whole).toLocaleString('pt-BR', { style: 'percent', maximumFractionDigits: 1 }) : '-';
+const percentTag = (part, whole) => whole ? ` <small class="share">(${formatPercent(part, whole)})</small>` : '';
+const sum = values => values.reduce((total, value) => total + value, 0);
+const average = values => values.length ? sum(values) / values.length : 0;
+const toMonthlyRate = yearlyPercent => Math.pow(1 + yearlyPercent / 100, 1 / 12) - 1;
+
+// "Índice absoluto" = ano * 12 + mês, para comparar meses de anos diferentes
+const monthLabel = monthIndex => `${MONTH_SHORT[monthIndex % 12]}/${Math.floor(monthIndex / 12)}`;
+
+function formatDuration(months) {
+  if (months === null) return 'mais de 100 anos';
+  const plural = count => `${count} ${count === 1 ? 'mês' : 'meses'}`;
+  return months >= 12 ? `${Math.floor(months / 12)} anos e ${plural(months % 12)}` : plural(months);
 }
 
-const hasPending = () => Object.keys(pending).length > 0;
-function status(color, text) {
+// ---------- Leitura e escrita dos dados ----------
+const selectedYear = () => $('year').value;
+const getValue = (key, month, year = selectedYear()) => data[year]?.[key + month] || '';
+const getAmount = (key, month, year) => parseNumber(getValue(key, month, year));
+const sumRows = (rows, month, year) => sum(rows.map(([key]) => getAmount(key, month, year)));
+const getSetting = key => data[SETTINGS_YEAR]?.[key] || '';
+
+function storeValue(year, key, value) {
+  (data[year] ??= {})[key] = value;
+  (pendingChanges[year] ??= {})[key] = value;
+}
+const setValue = (key, month, value) => storeValue(selectedYear(), key + month, value);
+
+function getMonthTotals(month, year = selectedYear()) {
+  const spent = sumRows([...FIXED_BILLS, ...CARD_AND_PIX], month, year);
+  const income = sumRows(INCOMES, month, year);
+  return { spent, income, balance: income - spent, invested: getAmount(INVESTMENT[0], month, year) };
+}
+
+// ---------- Salvamento no servidor ----------
+const hasPendingChanges = () => Object.keys(pendingChanges).length > 0;
+
+function showStatus(color, text) {
   $('status').dataset.color = color;
   $('status').textContent = text;
 }
-function save() {
-  status('yellow', 'Salvando…');
-  clearTimeout(timer);
-  timer = setTimeout(send, 400);
+
+function scheduleSave(delay = 400) {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(sendChanges, delay);
 }
-async function send() {
-  if (sending || !hasPending()) return;
-  const batch = pending;
-  pending = {};
-  sending = true;
+
+function saveChanges() {
+  showStatus('yellow', 'Salvando…');
+  scheduleSave();
+}
+
+async function sendChanges() {
+  if (isSending || !hasPendingChanges()) return;
+  const batch = pendingChanges;
+  pendingChanges = {};
+  isSending = true;
   try {
-    const res = await fetch('/api/data', { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    const response = await fetch('/api/data', { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(batch), keepalive: true });
-    if (!res.ok) throw new Error(res.status);
-    if (!hasPending()) status('green', 'Salvo');
+    if (!response.ok) throw new Error(response.status);
+    if (!hasPendingChanges()) showStatus('green', 'Salvo');
   } catch (error) {
-    // devolve à fila, sem passar por cima do que foi digitado depois
-    for (const year in batch) pending[year] = { ...batch[year], ...pending[year] };
-    status('red', error.message === '401'
+    // Devolve à fila, sem passar por cima do que foi digitado depois
+    for (const year in batch) pendingChanges[year] = { ...batch[year], ...pendingChanges[year] };
+    showStatus('red', error.message === '401'
       ? 'Sessão expirada: entre novamente em outra aba'
       : 'Não foi possível salvar, tentando de novo');
   }
-  sending = false;
-  if (hasPending()) { clearTimeout(timer); timer = setTimeout(send, 3000); }
-}
-addEventListener('beforeunload', e => { if (sending || hasPending()) { send(); e.preventDefault(); } });
-
-// Na primeira vez, envia para o servidor o que estava salvo no navegador
-function fromBrowser() {
-  let local = {};
-  try { local = JSON.parse(localStorage.getItem(KEY)) || {}; } catch {}
-  for (const year of Object.values(local))
-    for (let m = 0; m < 12; m++)
-      if (year['ent' + m] !== undefined) {
-        year['salario' + m] ??= year['ent' + m];
-        delete year['ent' + m];
-      }
-  return local;
+  isSending = false;
+  if (hasPendingChanges()) scheduleSave(3000);
 }
 
-// Soma as antigas contas em "Patrimônio" (os valores originais continuam no arquivo)
-function mergeBanks() {
-  for (const [year, values] of Object.entries(data))
-    for (let m = 0; m < 12; m++) {
-      if (values['pat' + m] !== undefined || !BANKS.some(([k]) => values[k + m])) continue;
-      values['pat' + m] = sum(BANKS.map(([k]) => num(values[k + m]))).toFixed(2);
-      (pending[year] ??= {})['pat' + m] = values['pat' + m];
-      save();
-    }
+// ---------- Montagem das tabelas ----------
+const buildMonthCells = buildCell => MONTH_SHORT.map((_, month) => buildCell(month)).join('');
+
+const buildInputRow = ([key, label, type = '']) => `<tr class="${type}">
+  <th>${label}<small class="mean" id="avg-${key}"></small></th>
+  ${buildMonthCells(month => `<td class="cell"><input inputmode="decimal" data-key="${key}" data-month="${month}" aria-label="${label} ${MONTH_SHORT[month]}"></td>`)}
+</tr>`;
+
+const buildTotalRow = (id, label, type = '') => `<tr class="total ${type}">
+  <th>${label}</th>${buildMonthCells(month => `<td id="${id}${month}"></td>`)}
+</tr>`;
+
+const buildHeader = () => `<thead><tr><th></th>${buildMonthCells(month => `<th>${MONTH_SHORT[month]}</th>`)}</tr></thead>`;
+
+function buildTables() {
+  $('app').innerHTML = `
+    <div class="split">
+      <div class="box">
+        <div class="title"><h2>Mês a mês</h2></div>
+        <table>${buildHeader()}<tbody>${MONTHLY_ROWS.map(buildInputRow).join('')}</tbody></table>
+      </div>
+      <div class="box">
+        <table><tbody>
+          ${buildTotalRow('rec', 'Receitas', 'income')}
+          ${buildTotalRow('gas', 'Gastos', 'bill')}
+          ${buildTotalRow('sal', 'Saldo')}
+        </tbody></table>
+      </div>
+    </div>
+    <div class="split">
+      <div class="box hero">
+        <div class="title"><h2>Patrimônio</h2></div>
+        <table>${buildHeader()}<tbody>${buildInputRow(NET_WORTH)}${buildTotalRow('varp', 'Variação %')}</tbody></table>
+      </div>
+    </div>`;
 }
 
-async function start() {
-  $('app').inert = true; // não deixa digitar antes de carregar
-  try {
-    const res = await fetch('/api/data');
-    if (res.status === 401) return location.reload(); // volta para o login
-    if (!res.ok) throw new Error(res.status);
-    data = await res.json();
-    if (!Object.keys(data).length) {
-      data = fromBrowser();
-      pending = structuredClone(data);
-      save();
-    }
-    mergeBanks();
-    load();
-    $('app').inert = false;
-    $('future').inert = false;
-    if (!hasPending()) status('green', 'Salvo');
-  } catch {
-    status('red', 'Não foi possível carregar os dados. Recarregue a página.');
-  }
-}
-
-const cells = fn => MONTHS.map((_, m) => fn(m)).join('');
-const inputRow = ([key, label, type = '']) => `<tr class="${type}"><th>${label}<small class="mean" id="avg-${key}"></small></th>${cells(m =>
-  `<td class="cell" data-col="${m}"><input inputmode="decimal" data-key="${key}" data-m="${m}" aria-label="${label} ${MONTHS[m]}"></td>`)}</tr>`;
-const totalRow = (id, label, type = '') => `<tr class="total ${type}"><th>${label}</th>${cells(m => `<td id="${id}${m}" data-col="${m}"></td>`)}</tr>`;
-const box = (title, rows, extra = '') => `<div class="box"><div class="title"><h2>${title}</h2>${extra}</div>
-  <table><thead><tr><th></th>${cells(m => `<th data-col="${m}">${MONTHS[m]}</th>`)}</tr></thead><tbody>${rows}</tbody></table></div>`;
-
-$('app').innerHTML =
-  `<div class="split"><div class="box"><div class="title"><h2>Mês a mês</h2></div>
-  <table><thead><tr><th></th>${cells(m => `<th>${MONTHS[m]}</th>`)}</tr></thead>
-    <tbody>${[...FIXED, ...FLOW].map(inputRow).join('')}</tbody></table></div>
-  <div class="box"><table><tbody>${totalRow('rec', 'Receitas', 'income') + totalRow('gas', 'Gastos', 'bill') +
-    totalRow('sal', 'Saldo')}</tbody></table></div></div>` +
-  `<div class="split"><div class="box hero"><div class="title"><h2>Patrimônio</h2></div>
-  <table><thead><tr><th></th>${cells(m => `<th>${MONTHS[m]}</th>`)}</tr></thead>
-    <tbody>${inputRow(['pat', 'Patrimônio']) + totalRow('varp', 'Variação %')}</tbody></table></div></div>`;
-
-function put(id, value, text = brl(value)) {
+// ---------- Atualização da tela (ano selecionado) ----------
+function showCell(id, value, text = formatMoney(value)) {
   $(id).textContent = text;
   $(id).classList.toggle('neg', value < 0);
 }
 
-function lastBefore(year) {
-  for (const y of Object.keys(data).filter(y => y > '0000' && y < year).sort().reverse())
-    for (let m = 11; m >= 0; m--)
-      if (get('pat', m, y)) return num(get('pat', m, y));
+function updateMonthTotals(monthTotals) {
+  monthTotals.forEach(({ income, spent, balance }, month) => {
+    showCell('rec' + month, income);
+    showCell('gas' + month, spent);
+    showCell('sal' + month, balance);
+    $('sal' + month).classList.toggle('positive', balance > 0);
+    $('sal' + month).insertAdjacentHTML('beforeend', percentTag(balance, income));
+  });
+}
+
+// Último patrimônio preenchido antes do ano informado (para comparar com janeiro)
+function lastNetWorthBefore(year) {
+  const previousYears = Object.keys(data).filter(y => y > SETTINGS_YEAR && y < year).sort().reverse();
+  for (const previousYear of previousYears)
+    for (let month = 11; month >= 0; month--)
+      if (getValue(NET_WORTH[0], month, previousYear)) return getAmount(NET_WORTH[0], month, previousYear);
   return 0;
 }
 
-function update() {
-  const months = [], reserve = [];
-  let previous = 0;
-  MONTHS.forEach((_, m) => {
-    const v = key => num(get(key, m));
-    const fix = sum(FIXED.map(([k]) => v(k)));
-    const gas = fix + v('pix') + v('cc'), ent = v('salario') + v('extra') + v('reemb'), sal = ent - gas;
-    months.push({ gas, ent, sal });
-    reserve.push(v('res'));
-    put('rec' + m, ent); put('gas' + m, gas);
-    put('sal' + m, sal);
-    $('sal' + m).classList.toggle('positive', sal > 0);
-    $('sal' + m).insertAdjacentHTML('beforeend', share(sal, ent));
-
-    const filled = get('pat', m), total = num(filled);
-    // Janeiro compara com o último mês preenchido dos anos anteriores
-    if (!m) previous = lastBefore(+$('year').value);
-    const diff = filled && previous ? total - previous : null;
-    put('varp' + m, diff, diff === null ? '-' : (diff > 0 ? '+' : '') + pct(diff, previous));
-    $('varp' + m).classList.toggle('positive', diff > 0);
-    if (filled) previous = total;
+function updateNetWorthVariation() {
+  let previous = lastNetWorthBefore(+selectedYear());
+  MONTH_SHORT.forEach((_, month) => {
+    const isFilled = getValue(NET_WORTH[0], month);
+    const current = parseNumber(isFilled);
+    const difference = isFilled && previous ? current - previous : null;
+    const text = difference === null ? '-' : (difference > 0 ? '+' : '') + formatPercent(difference, previous);
+    showCell('varp' + month, difference, text);
+    $('varp' + month).classList.toggle('positive', difference > 0);
+    if (isFilled) previous = current;
   });
-
-  const used = months.filter(x => x.gas || x.ent);
-
-  // Média de cada linha, ao lado do nome
-  const filledMonths = months.flatMap((x, m) => x.gas || x.ent ? [m] : []);
-  for (const [key] of [...FIXED, ...FLOW])
-    $('avg-' + key).textContent = filledMonths.length ? `(${brl(avg(filledMonths.map(m => num(get(key, m)))))})` : '';
-  const stats = [
-    ['Saldo do ano', sum(used.map(x => x.sal))],
-    ['Média de gastos', avg(used.map(x => x.gas))],
-    ['Média de receitas', avg(used.map(x => x.ent))],
-    ['Média de saldo', avg(used.map(x => x.sal)),
-      share(avg(used.map(x => x.sal)), avg(used.map(x => x.ent)))],
-    ['Saldo investimentos', sum(reserve)]
-  ];
-  $('summary').innerHTML = stats.map(([label, v, extra = '']) =>
-    `<div class="stat">${label}<b class="${v < 0 ? 'neg' : ''}">${brl(v)}${extra}</b></div>`).join('');
-
-  const max = Math.max(1, ...months.flatMap(x => [x.ent, x.gas]), ...reserve);
-  const bar = (v, cls, label) => `<i class="${cls}" style="height:${Math.max(0, v) / max * 100}%" title="${label}: ${brl(v)}"></i>`;
-  forecast();
-  $('chart').innerHTML = months.map((x, m) =>
-    `<div class="month"><div class="bars">${bar(x.ent, 'in', 'Receitas')}${bar(x.gas, 'out', 'Gastos')}${bar(reserve[m], 'res', 'Investimentos')}</div><small>${MONTHS[m]}</small></div>`).join('');
 }
 
-const GOAL = 1e6;
-// Os campos da previsão ficam salvos no "ano" 0000
-const setting = key => data['0000']?.[key] || '';
-const monthName = t => `${MONTHS[t % 12]}/${Math.floor(t / 12)}`;
+function updateRowAverages(filledMonths) {
+  for (const [key] of MONTHLY_ROWS) {
+    const rowAverage = average(filledMonths.map(month => getAmount(key, month)));
+    $('avg-' + key).textContent = filledMonths.length ? `(${formatMoney(rowAverage)})` : '';
+  }
+}
 
-function forecast() {
-  const history = [], savings = [], months = [];
-  const current = today.getFullYear() * 12 + today.getMonth();
-  Object.keys(data).filter(y => y !== '0000').sort().forEach(year => MONTHS.forEach((_, m) => {
-    const t = year * 12 + m, v = key => num(get(key, m, year));
-    if (get('pat', m, year)) history.push([t, v('pat')]);
-    const income = v('salario') + v('extra') + v('reemb');
-    if (income && t <= current) {
-      const spent = sum([...FIXED, ['pix'], ['cc']].map(([k]) => v(k)));
-      savings.push(income - spent);
-      months.push({ t, income, spent });
-    }
-  }));
+// Meses que o patrimônio cobre e, entre parênteses, o valor para a meta
+function buildEmergencyCard() {
+  const { netWorthHistory, pastMonths } = collectHistory();
+  const monthlySpending = average(pastMonths.slice(-12).map(month => month.spent));
+  let content = '-';
+  if (monthlySpending && netWorthHistory.length) {
+    const [, netWorth] = netWorthHistory.at(-1);
+    const coveredMonths = (netWorth / monthlySpending).toLocaleString('pt-BR', { maximumFractionDigits: 1 });
+    content = `${coveredMonths} meses <small class="share">12 meses: ${formatMoney(EMERGENCY_MONTHS * monthlySpending)}</small>`;
+  }
+  return `<div class="stat">Reserva de emergência<b>${content}</b></div>`;
+}
+
+// Quanto o patrimônio atual renderia em um mês com o "Rendimento ao ano"
+function buildYieldCard() {
+  const { netWorthHistory } = collectHistory();
+  const typedRate = parseNumber(getSetting('rate'));
+  const yearlyRate = typedRate > 0 ? typedRate : DEFAULT_YEARLY_RATE;
+  const content = netWorthHistory.length
+    ? `${formatMoney(netWorthHistory.at(-1)[1] * toMonthlyRate(yearlyRate))} <small class="share">(${yearlyRate.toLocaleString('pt-BR')}% ao ano)</small>`
+    : '-';
+  return `<div class="stat">Rendimento mensal<b>${content}</b></div>`;
+}
+
+function updateSummary(monthTotals, filledTotals) {
+  const averageIncome = average(filledTotals.map(month => month.income));
+  const averageBalance = average(filledTotals.map(month => month.balance));
+  const cards = [
+    ['Saldo do ano', sum(filledTotals.map(month => month.balance))],
+    ['Média de gastos', average(filledTotals.map(month => month.spent))],
+    ['Média de receitas', averageIncome],
+    ['Média de saldo', averageBalance, percentTag(averageBalance, averageIncome)],
+    ['Saldo investimentos', sum(monthTotals.map(month => month.invested))]
+  ];
+  $('summary').innerHTML = cards.map(([label, value, extra = '']) =>
+    `<div class="stat">${label}<b class="${value < 0 ? 'neg' : ''}">${formatMoney(value)}${extra}</b></div>`).join('') + buildEmergencyCard() + buildYieldCard();
+}
+
+function updateBarChart(monthTotals) {
+  const highest = Math.max(1, ...monthTotals.flatMap(month => [month.income, month.spent, month.invested]));
+  const buildBar = (value, cssClass, label) =>
+    `<i class="${cssClass}" style="height:${Math.max(0, value) / highest * 100}%" title="${label}: ${formatMoney(value)}"></i>`;
+  $('chart').innerHTML = monthTotals.map((totals, month) => `<div class="month">
+    <div class="bars">${buildBar(totals.income, 'in', 'Receitas')}${buildBar(totals.spent, 'out', 'Gastos')}${buildBar(totals.invested, 'res', 'Investimentos')}</div>
+    <small>${MONTH_SHORT[month]}</small>
+  </div>`).join('');
+}
+
+function updateScreen() {
+  const monthTotals = MONTH_SHORT.map((_, month) => getMonthTotals(month));
+  const hasMovement = totals => totals.spent || totals.income;
+  const filledMonths = MONTH_SHORT.map((_, month) => month).filter(month => hasMovement(monthTotals[month]));
+
+  updateMonthTotals(monthTotals);
+  updateNetWorthVariation();
+  updateRowAverages(filledMonths);
+  updateSummary(monthTotals, monthTotals.filter(hasMovement));
+  updateBarChart(monthTotals);
+  updateForecasts();
+}
+
+// ---------- Previsões (todos os anos) ----------
+function collectHistory() {
+  const netWorthHistory = [];   // [índice absoluto do mês, patrimônio]
+  const pastMonths = [];        // meses com receita, até o mês atual
+  const currentMonthIndex = today.getFullYear() * 12 + today.getMonth();
+
+  for (const year of Object.keys(data).filter(y => y !== SETTINGS_YEAR).sort())
+    MONTH_SHORT.forEach((_, month) => {
+      const monthIndex = year * 12 + month;
+      if (getValue(NET_WORTH[0], month, year))
+        netWorthHistory.push([monthIndex, getAmount(NET_WORTH[0], month, year)]);
+      const totals = getMonthTotals(month, year);
+      if (totals.income && monthIndex <= currentMonthIndex) pastMonths.push(totals);
+    });
+
+  return { netWorthHistory, pastMonths };
+}
+
+// Quantos meses até chegar ao alvo (null se passar de 100 anos)
+function monthsUntil(target, startValue, monthlySaving, monthlyRate) {
+  let value = startValue;
+  for (let months = 0; months <= MAX_FORECAST_MONTHS; months++) {
+    if (value >= target) return months;
+    value = value * (1 + monthlyRate) + monthlySaving;
+  }
+  return null;
+}
+
+function updateForecasts() {
+  const { netWorthHistory, pastMonths } = collectHistory();
+  const recentMonths = pastMonths.slice(-12);
 
   // Campo vazio: usa a média do saldo dos últimos 12 meses com receita
-  const average = avg(savings.slice(-12));
-  $('saving').placeholder = fmt(String(average.toFixed(2)));
-  const saving = setting('saving') ? num(setting('saving')) : average;
-  const monthly = Math.pow(1 + Math.max(-99, num(setting('rate'))) / 100, 1 / 12) - 1;
+  const averageSaving = average(recentMonths.map(month => month.balance));
+  $('saving').placeholder = formatInput(averageSaving.toFixed(2));
+  const monthlySaving = getSetting('saving') ? parseNumber(getSetting('saving')) : averageSaving;
 
-  plans({ history, months, saving, monthly });
+  updateFreedom(netWorthHistory, average(recentMonths.map(month => month.spent)), monthlySaving);
+  updateNetWorthForecast(netWorthHistory, monthlySaving);
+}
 
-  if (!history.length) {
+const buildLine = (label, value) => `<p>${label}<b>${value}</b></p>`;
+
+function updateFreedom(netWorthHistory, monthlySpending, monthlySaving) {
+  if (!monthlySpending || !netWorthHistory.length) {
+    $('freedom').innerHTML = 'Preencha receitas, gastos e Patrimônio.';
+    return;
+  }
+  const [lastMonthIndex, netWorth] = netWorthHistory.at(-1);
+
+  const typedRate = parseNumber(getSetting('rate'));
+  const yearlyRate = typedRate > 0 ? typedRate : DEFAULT_YEARLY_RATE;
+  const freedomGoal = monthlySpending * 12 / (yearlyRate / 100);
+  const monthsLeft = monthsUntil(freedomGoal, netWorth, monthlySaving, toMonthlyRate(yearlyRate));
+  const forecastDate =
+    monthsLeft === 0 ? 'Já alcançada' :
+    monthsLeft === null ? 'Mais de 100 anos' :
+    `${monthLabel(lastMonthIndex + monthsLeft)} (em ${formatDuration(monthsLeft)})`;
+
+  $('freedom').innerHTML =
+    buildLine('Patrimônio necessário', formatMoney(freedomGoal)) +
+    buildLine('Previsão', forecastDate) +
+    buildLine('Já alcançado', formatPercent(netWorth, freedomGoal)) +
+    buildLine('Falta', netWorth >= freedomGoal ? 'Meta alcançada' : formatMoney(freedomGoal - netWorth)) +
+    `<small>Com ${yearlyRate.toLocaleString('pt-BR')}% ao ano, o rendimento cobre seu gasto médio. Não considera inflação nem impostos.</small>`;
+}
+
+// Projeta o patrimônio mês a mês até a meta final
+function projectNetWorth([startMonthIndex, startValue], monthlySaving, monthlyRate) {
+  const projection = [[startMonthIndex, startValue]];
+  let value = startValue;
+  while (value < FINAL_GOAL && projection.length <= MAX_FORECAST_MONTHS) {
+    value = value * (1 + monthlyRate) + monthlySaving;
+    projection.push([startMonthIndex + projection.length, value]);
+  }
+  return projection;
+}
+
+function updateNetWorthForecast(netWorthHistory, monthlySaving) {
+  if (!netWorthHistory.length) {
     $('forecast').textContent = 'Preencha "Patrimônio" para ver a previsão.';
     $('line').innerHTML = '';
     return;
   }
+  const lastPoint = netWorthHistory.at(-1);
+  const [lastMonthIndex, netWorth] = lastPoint;
+  const monthlyRate = toMonthlyRate(Math.max(-99, parseNumber(getSetting('rate'))));
+  const projection = projectNetWorth(lastPoint, monthlySaving, monthlyRate);
 
-  let [t, total] = history.at(-1);
-  const future = [[t, total]];
-  while (total < GOAL && future.length <= 1200) {
-    total = total * (1 + monthly) + saving;
-    future.push([++t, total]);
-  }
-  const reached = total >= GOAL;
-  const [, now] = history.at(-1);
-  $('forecast').innerHTML = `Patrimônio atual: <b>${brl(now)}</b>`;
-  const marks = MARKS.map(([goal, name]) => {
-    const n = monthsTo(goal, now, saving, monthly);
-    return { goal, name, point: n ? future[n] : null,
-      text: n === 0 ? 'alcançado' : n === null ? 'mais de 100 anos' : `${monthName(history.at(-1)[0] + n)}, em ${span(n)}` };
-  });
-  $('marks').innerHTML = marks.map(x => `<small><b>${x.name}:</b> ${x.text}</small>`).join('');
-  const shown = reached ? future : history.slice(-1);
-  const all = [...history, ...shown];
-  const first = history[0][0], last = Math.max(...all.map(p => p[0]));
-  const max = Math.max(GOAL, ...all.map(p => p[1]));
-  const xy = ([time, v]) => `${(time - first) / Math.max(1, last - first) * 990 + 5} ${255 - Math.max(0, v) / max * 250}`;
-  const path = points => 'M' + points.map(xy).join(' L');
-  const level = v => 255 - v / max * 250;
-  $('line').innerHTML = `<small>${brl(max)}</small>
-    <div class="plot">${marks.map(x => `<span style="top:${level(x.goal) / 2.6}%">${x.name}</span>`).join('')}
-    <svg viewBox="0 0 1000 260" preserveAspectRatio="none" role="img" aria-label="Evolução do patrimônio">
-      ${marks.map(x => `<path class="goal" d="M0 ${level(x.goal)} H1000"/>`).join('')}<path class="goal" d="M0 255 H1000"/>
-      <path class="past" d="${path(history)}"/>
-      ${history.map(p => `<path class="dot" d="M${xy(p)} h0"/>`).join('')}
-      <path class="next" d="${path(shown)}"/>
-      ${marks.filter(x => x.point && reached).map(x => `<path class="mark" d="M${xy(x.point)} h0"/>`).join('')}
-    </svg></div>
-    <div class="axis"><small>${monthName(first)}</small><small>${monthName(last)}</small></div>`;
-}
-
-const FIELDS = ['saving', 'rate'];
-const MARKS = [[3e5, '300 mil'], [5e5, '500 mil'], [1e6, '1 milhão']];
-
-const span = n => n === null ? 'mais de 100 anos' : n >= 12 ? `${Math.floor(n / 12)} anos e ${n % 12} ${n % 12 === 1 ? 'mês' : 'meses'}` : `${n} ${n === 1 ? 'mês' : 'meses'}`;
-function monthsTo(target, value, saving, monthly) {
-  for (let n = 0; n <= 1200; n++, value = value * (1 + monthly) + saving)
-    if (value >= target) return n;
-  return null;
-}
-const row = (label, value) => `<p>${label}<b>${value}</b></p>`;
-
-// Só com os números preenchidos, sem simulação
-function plans({ history, months, saving }) {
-  const spending = avg(months.slice(-12).map(x => x.spent));
-  const pat = history.at(-1)?.[1];
-
-  // Usa o mesmo "Rendimento ao ano" do gráfico (ou 5%, se vazio)
-  const yearly = num(setting('rate')) > 0 ? num(setting('rate')) : 5;
-
-  if (!spending || pat === undefined) {
-    $('emergency').innerHTML = $('freedom').innerHTML = 'Preencha receitas, gastos e Patrimônio.';
-    return;
-  }
-  const basis = row('Gasto médio por mês', brl(spending)) + row('Patrimônio atual', brl(pat));
-  const reserve = 12 * spending, freedom = spending * 12 / (yearly / 100);
-  $('emergency').innerHTML = basis +
-    row('Cobre hoje', `${(pat / spending).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} meses`) +
-    row('Meta de 12 meses', brl(reserve));
-  // Quando chega lá: patrimônio atual + economia mensal + rendimento
-  const n = monthsTo(freedom, pat, saving, Math.pow(1 + yearly / 100, 1 / 12) - 1);
-  const forecastDate = n === 0 ? 'Já alcançada' : n === null ? 'Mais de 100 anos' : `${monthName(history.at(-1)[0] + n)} (em ${span(n)})`;
-
-  $('freedom').innerHTML =
-    row('Patrimônio necessário', brl(freedom)) +
-    row('Previsão', forecastDate) +
-    row('Já alcançado', pct(pat, freedom)) +
-    row('Falta', pat >= freedom ? 'Meta alcançada' : brl(freedom - pat)) +
-    `<small>Com ${yearly.toLocaleString('pt-BR')}% ao ano, o rendimento cobre seu gasto médio. Não considera inflação nem impostos.</small>`;
-}
-
-for (const key of FIELDS)
-  $(key).addEventListener('input', e => {
-    (data['0000'] ??= {})[key] = e.target.value;
-    (pending['0000'] ??= {})[key] = e.target.value;
-    save(); forecast();
+  const milestones = MILESTONES.map(([goal, name]) => {
+    const monthsLeft = monthsUntil(goal, netWorth, monthlySaving, monthlyRate);
+    const text =
+      monthsLeft === 0 ? 'alcançado' :
+      monthsLeft === null ? 'mais de 100 anos' :
+      `${monthLabel(lastMonthIndex + monthsLeft)}, em ${formatDuration(monthsLeft)}`;
+    return { goal, name, text, point: monthsLeft ? projection[monthsLeft] : null };
   });
 
-function load() {
-  FIELDS.forEach(key => $(key).value = setting(key));
-  document.querySelectorAll('input[data-key]').forEach(i => i.value = fmt(get(i.dataset.key, i.dataset.m)));
-  update();
+  $('forecast').innerHTML = `Patrimônio atual: <b>${formatMoney(netWorth)}</b>`;
+  $('marks').innerHTML = milestones.map(({ name, text }) => `<small><b>${name}:</b> ${text}</small>`).join('');
+  drawLineChart(netWorthHistory, projection, milestones);
 }
 
-const app = $('app');
-app.addEventListener('input', e => {
-  const { key, m } = e.target.dataset;
-  set(key, m, e.target.value); save(); update();
-});
-// Mostra o que foi digitado ao editar, e o valor formatado ao sair
-app.addEventListener('focusin', e => {
-  const { key, m } = e.target.dataset;
-  if (key) { e.target.value = get(key, m); e.target.select(); }
-});
-app.addEventListener('focusout', e => {
-  const { key, m } = e.target.dataset;
-  if (key) e.target.value = fmt(get(key, m));
-});
-app.addEventListener('keydown', e => {
-  if (e.key !== 'Enter' || !e.target.dataset.key) return;
-  const column = [...app.querySelectorAll(`input[data-m="${e.target.dataset.m}"]`)];
-  column[column.indexOf(e.target) + 1]?.focus();
-});
+function drawLineChart(netWorthHistory, projection, milestones) {
+  const reachesGoal = projection.at(-1)[1] >= FINAL_GOAL;
+  const forecastPoints = reachesGoal ? projection : netWorthHistory.slice(-1);
+  const allPoints = [...netWorthHistory, ...forecastPoints];
+  const firstMonth = netWorthHistory[0][0];
+  const lastMonth = Math.max(...allPoints.map(([monthIndex]) => monthIndex));
+  const highestValue = Math.max(FINAL_GOAL, ...allPoints.map(([, value]) => value));
+
+  // Converte para as coordenadas do SVG (1000 x 260)
+  const toX = monthIndex => (monthIndex - firstMonth) / Math.max(1, lastMonth - firstMonth) * 990 + 5;
+  const toY = value => 255 - Math.max(0, value) / highestValue * 250;
+  const toCoordinates = ([monthIndex, value]) => `${toX(monthIndex)} ${toY(value)}`;
+  const toPath = points => 'M' + points.map(toCoordinates).join(' L');
+  const buildDot = (point, cssClass) => `<path class="${cssClass}" d="M${toCoordinates(point)} h0"/>`;
+
+  const labels = milestones.map(({ goal, name }) => `<span style="top:${toY(goal) / 2.6}%">${name}</span>`).join('');
+  const goalLines = milestones.map(({ goal }) => `<path class="goal" d="M0 ${toY(goal)} H1000"/>`).join('');
+  const historyDots = netWorthHistory.map(point => buildDot(point, 'dot')).join('');
+  const milestoneDots = reachesGoal
+    ? milestones.filter(({ point }) => point).map(({ point }) => buildDot(point, 'mark')).join('')
+    : '';
+
+  $('line').innerHTML = `<small>${formatMoney(highestValue)}</small>
+    <div class="plot">${labels}
+      <svg viewBox="0 0 1000 260" preserveAspectRatio="none" role="img" aria-label="Evolução do patrimônio">
+        ${goalLines}<path class="goal" d="M0 255 H1000"/>
+        <path class="past" d="${toPath(netWorthHistory)}"/>
+        ${historyDots}
+        <path class="next" d="${toPath(forecastPoints)}"/>
+        ${milestoneDots}
+      </svg>
+    </div>
+    <div class="axis"><small>${monthLabel(firstMonth)}</small><small>${monthLabel(lastMonth)}</small></div>`;
+}
+
+// ---------- Eventos ----------
+function fillFields() {
+  for (const field of SETTING_FIELDS) $(field).value = getSetting(field);
+  for (const input of document.querySelectorAll('input[data-key]'))
+    input.value = formatInput(getValue(input.dataset.key, input.dataset.month));
+  updateScreen();
+}
+
 // Colar várias células direto do Excel
-app.addEventListener('paste', e => {
-  const text = e.clipboardData.getData('text').replace(/\r?\n$/, '');
-  if (!e.target.dataset.key || !/[\t\n]/.test(text)) return;
-  e.preventDefault();
-  const rows = [...e.target.closest('table').querySelectorAll('tr')].filter(r => r.querySelector('input'));
-  const start = rows.indexOf(e.target.closest('tr'));
-  text.split(/\r?\n/).forEach((line, r) => line.split('\t').forEach((value, c) => {
-    const input = rows[start + r]?.querySelector(`input[data-m="${+e.target.dataset.m + c}"]`);
-    if (input) set(input.dataset.key, input.dataset.m, /\d/.test(value) ? value.trim() : '');
-  }));
-  e.target.blur(); save(); load();
-});
+function pasteFromSpreadsheet(event) {
+  const text = event.clipboardData.getData('text').replace(/\r?\n$/, '');
+  const { key, month } = event.target.dataset;
+  if (!key || !/[\t\n]/.test(text)) return;
+  event.preventDefault();
 
-for (let y = today.getFullYear() - 3; y <= today.getFullYear() + 2; y++)
-  $('year').add(new Option(y, y, y === today.getFullYear(), y === today.getFullYear()));
-$('year').onchange = load;
+  const inputRows = [...event.target.closest('table').querySelectorAll('tr')].filter(row => row.querySelector('input'));
+  const firstRow = inputRows.indexOf(event.target.closest('tr'));
+  text.split(/\r?\n/).forEach((line, rowOffset) => line.split('\t').forEach((cellText, columnOffset) => {
+    const input = inputRows[firstRow + rowOffset]?.querySelector(`input[data-month="${+month + columnOffset}"]`);
+    if (input) setValue(input.dataset.key, input.dataset.month, /\d/.test(cellText) ? cellText.trim() : '');
+  }));
+
+  event.target.blur();
+  saveChanges();
+  fillFields();
+}
+
+function setUpTableEvents() {
+  const tables = $('app');
+  tables.addEventListener('input', ({ target }) => {
+    setValue(target.dataset.key, target.dataset.month, target.value);
+    saveChanges();
+    updateScreen();
+  });
+  // Mostra o que foi digitado ao editar, e o valor formatado ao sair
+  tables.addEventListener('focusin', ({ target }) => {
+    const { key, month } = target.dataset;
+    if (!key) return;
+    target.value = getValue(key, month);
+    target.select();
+  });
+  tables.addEventListener('focusout', ({ target }) => {
+    const { key, month } = target.dataset;
+    if (key) target.value = formatInput(getValue(key, month));
+  });
+  // Enter vai para a linha de baixo
+  tables.addEventListener('keydown', ({ key, target }) => {
+    if (key !== 'Enter' || !target.dataset.key) return;
+    const column = [...tables.querySelectorAll(`input[data-month="${target.dataset.month}"]`)];
+    column[column.indexOf(target) + 1]?.focus();
+  });
+  tables.addEventListener('paste', pasteFromSpreadsheet);
+}
+
+function setUpSettingFields() {
+  for (const field of SETTING_FIELDS)
+    $(field).addEventListener('input', event => {
+      storeValue(SETTINGS_YEAR, field, event.target.value);
+      saveChanges();
+      updateScreen();
+    });
+}
+
+function setUpYearSelect() {
+  const currentYear = today.getFullYear();
+  for (let year = currentYear - 3; year <= currentYear + 2; year++)
+    $('year').add(new Option(year, year, year === currentYear, year === currentYear));
+  $('year').onchange = fillFields;
+}
 
 // No celular aparece um mês por vez
-function showMonth(m) {
-  $('month').value = document.body.dataset.month = (m + 12) % 12;
+function showMonth(month) {
+  $('month').value = document.body.dataset.month = (month + 12) % 12;
 }
-['Janeiro','Fevereiro','Março','Abril','Maio','Junho','Julho','Agosto','Setembro','Outubro','Novembro','Dezembro']
-  .forEach((name, m) => $('month').add(new Option(name, m)));
-$('month').onchange = () => showMonth(+$('month').value);
-document.querySelectorAll('[data-step]').forEach(b => b.onclick = () => showMonth(+$('month').value + +b.dataset.step));
-showMonth(today.getMonth());
-start();
+
+function setUpMonthPicker() {
+  MONTH_NAMES.forEach((name, month) => $('month').add(new Option(name, month)));
+  $('month').onchange = () => showMonth(+$('month').value);
+  for (const button of document.querySelectorAll('[data-step]'))
+    button.onclick = () => showMonth(+$('month').value + +button.dataset.step);
+  showMonth(today.getMonth());
+}
+
+// ---------- Início ----------
+async function loadData() {
+  $('app').inert = true; // não deixa digitar antes de carregar
+  try {
+    const response = await fetch('/api/data');
+    if (response.status === 401) return location.reload(); // volta para o login
+    if (!response.ok) throw new Error(response.status);
+    data = await response.json();
+    fillFields();
+    $('app').inert = false;
+    $('future').inert = false;
+    $('highlight').inert = false;
+    showStatus('green', 'Salvo');
+  } catch {
+    showStatus('red', 'Não foi possível carregar os dados. Recarregue a página.');
+  }
+}
+
+addEventListener('beforeunload', event => {
+  if (!isSending && !hasPendingChanges()) return;
+  sendChanges();
+  event.preventDefault();
+});
+
+buildTables();
+setUpTableEvents();
+setUpSettingFields();
+setUpYearSelect();
+setUpMonthPicker();
+loadData();

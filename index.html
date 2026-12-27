@@ -13,9 +13,14 @@
   <select id="year" aria-label="Ano"></select>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💰</text></svg>">
 </header>
+<div id="highlight" inert>
+  <label for="rate">Rendimento ao ano</label>
+  <span><input id="rate" inputmode="decimal" placeholder="0"> %</span>
+  <small>Usado no rendimento mensal, na previsão e na independência financeira.</small>
+</div>
 <section id="summary"></section>
-<section id="chart" aria-label="Entradas, gastos e investimentos por mês"></section>
-<p class="legend"><i class="in"></i> Receitas <i class="out"></i> Gastos <i class="res"></i> Investimentos</p>
+<section id="chart" aria-label="Receitas, gastos e reserva por mês"></section>
+<p class="legend"><i class="in"></i> Receitas <i class="out"></i> Gastos <i class="res"></i> Reserva</p>
 <nav id="picker" aria-label="Mês">
   <button type="button" data-step="-1" aria-label="Mês anterior">‹</button>
   <select id="month" aria-label="Mês"></select>
@@ -26,14 +31,12 @@
   <h2>Patrimônio e previsão de R$ 1 milhão</h2>
   <div class="fields">
     <label>Guardando por mês (R$)<input id="saving" inputmode="decimal"></label>
-    <label>Rendimento ao ano (%)<input id="rate" inputmode="decimal" placeholder="0"></label>
   </div>
   <p id="forecast" role="status"></p>
   <div id="marks"></div>
   <div id="line"></div>
   <p class="legend">Linha cheia: histórico. Tracejada: previsão.</p>
   <div class="parts">
-    <div><h2>Reserva de emergência</h2><div id="emergency"></div></div>
     <div><h2>Independência financeira</h2><div id="freedom"></div></div>
   </div>
 </section>
