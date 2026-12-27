@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Finanças</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Finanças</h1>
+  <span id="status" role="status" data-color="yellow">Carregando…</span>
+  <select id="year" aria-label="Ano"></select>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💰</text></svg>">
+</header>
+<section id="summary"></section>
+<section id="chart" aria-label="Entradas, gastos e investimentos por mês"></section>
+<p class="legend"><i class="in"></i> Receitas <i class="out"></i> Gastos <i class="res"></i> Investimentos</p>
+<nav id="picker" aria-label="Mês">
+  <button type="button" data-step="-1" aria-label="Mês anterior">‹</button>
+  <select id="month" aria-label="Mês"></select>
+  <button type="button" data-step="1" aria-label="Próximo mês">›</button>
+</nav>
+<main id="app"></main>
+<section id="future" class="box" inert>
+  <h2>Patrimônio e previsão de R$ 1 milhão</h2>
+  <div class="fields">
+    <label>Guardando por mês (R$)<input id="saving" inputmode="decimal"></label>
+    <label>Rendimento ao ano (%)<input id="rate" inputmode="decimal" placeholder="0"></label>
+  </div>
+  <p id="forecast" role="status"></p>
+  <div id="marks"></div>
+  <div id="line"></div>
+  <p class="legend">Linha cheia: histórico. Tracejada: previsão.</p>
+  <div class="parts">
+    <div><h2>Reserva de emergência</h2><div id="emergency"></div></div>
+    <div><h2>Independência financeira</h2><div id="freedom"></div></div>
+  </div>
+</section>
+<script src="app.js"></script>
+</body>
+</html>
