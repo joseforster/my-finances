@@ -2,6 +2,14 @@
 
 A simple self-hosted web app that replaces a personal finance spreadsheet. Plain HTML, CSS and JavaScript, with a small Node server and no dependencies.
 
+## About
+
+> **This project was created by AI.** I only supervised it: I described what I wanted, tested it and asked for changes.
+
+I made it for fun, to test AI-assisted development, and to replace my Excel spreadsheet. The tools on the market that I looked at felt too complicated for what I needed.
+
+It is meant **for personal use only**. It comes with no guarantees, and its forecasts are estimates, not financial advice.
+
 ## Features
 
 - Monthly expenses, income, investments and net worth
