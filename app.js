@@ -187,10 +187,13 @@ function updateNetWorthVariation() {
   });
 }
 
-function updateRowAverages(filledMonths) {
+// Média de cada linha, contando só as células preenchidas
+function updateRowAverages() {
   for (const [key] of MONTHLY_ROWS) {
-    const rowAverage = average(filledMonths.map(month => getAmount(key, month)));
-    $('avg-' + key).textContent = filledMonths.length ? `(${formatMoney(rowAverage)})` : '';
+    const amounts = MONTH_SHORT.map((_, month) => month)
+      .filter(month => getValue(key, month))
+      .map(month => getAmount(key, month));
+    $('avg-' + key).textContent = amounts.length ? `(${formatMoney(average(amounts))})` : '';
   }
 }
 
@@ -222,11 +225,11 @@ function updateSummary(monthTotals, filledTotals) {
   const averageIncome = average(filledTotals.map(month => month.income));
   const averageBalance = average(filledTotals.map(month => month.balance));
   const cards = [
-    ['Saldo do ano', sum(filledTotals.map(month => month.balance))],
+    ['Saldo', sum(filledTotals.map(month => month.balance))],
     ['Média de gastos', average(filledTotals.map(month => month.spent))],
     ['Média de receitas', averageIncome],
     ['Média de saldo', averageBalance, percentTag(averageBalance, averageIncome)],
-    ['Saldo investimentos', sum(monthTotals.map(month => month.invested))]
+    ['Investimentos', sum(monthTotals.map(month => month.invested))]
   ];
   $('summary').innerHTML = cards.map(([label, value, extra = '']) =>
     `<div class="stat">${label}<b class="${value < 0 ? 'neg' : ''}">${formatMoney(value)}${extra}</b></div>`).join('') + buildEmergencyCard() + buildYieldCard();
@@ -245,11 +248,10 @@ function updateBarChart(monthTotals) {
 function updateScreen() {
   const monthTotals = MONTH_SHORT.map((_, month) => getMonthTotals(month));
   const hasMovement = totals => totals.spent || totals.income;
-  const filledMonths = MONTH_SHORT.map((_, month) => month).filter(month => hasMovement(monthTotals[month]));
 
   updateMonthTotals(monthTotals);
   updateNetWorthVariation();
-  updateRowAverages(filledMonths);
+  updateRowAverages();
   updateSummary(monthTotals, monthTotals.filter(hasMovement));
   updateBarChart(monthTotals);
   updateForecasts();
@@ -287,8 +289,8 @@ function updateForecasts() {
   const { netWorthHistory, pastMonths } = collectHistory();
   const recentMonths = pastMonths.slice(-12);
 
-  // Campo vazio: usa a média do saldo dos últimos 12 meses com receita
-  const averageSaving = average(recentMonths.map(month => month.balance));
+  // Campo vazio: usa a média investida nos últimos 12 meses com receita
+  const averageSaving = average(recentMonths.map(month => month.invested));
   $('saving').placeholder = formatInput(averageSaving.toFixed(2));
   const monthlySaving = getSetting('saving') ? parseNumber(getSetting('saving')) : averageSaving;
 
