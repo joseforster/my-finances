@@ -120,7 +120,7 @@ const buildMonthCells = buildCell => MONTH_SHORT.map((_, month) => buildCell(mon
 
 const buildInputRow = ([key, label, type = '']) => `<tr class="${type}">
   <th>${label}<small class="mean" id="avg-${key}"></small></th>
-  ${buildMonthCells(month => `<td class="cell"><input inputmode="decimal" data-key="${key}" data-month="${month}" aria-label="${label} ${MONTH_SHORT[month]}"></td>`)}
+  ${buildMonthCells(month => `<td class="cell"><input inputmode="${key === INVESTMENT[0] ? 'text' : 'decimal'}" data-key="${key}" data-month="${month}" aria-label="${label} ${MONTH_SHORT[month]}"></td>`)}
 </tr>`;
 
 const buildTotalRow = (id, label, type = '') => `<tr class="total ${type}">
@@ -160,6 +160,12 @@ function buildTables() {
 function showCell(id, value, text = formatMoney(value)) {
   $(id).textContent = text;
   $(id).classList.toggle('neg', value < 0);
+}
+
+// Retiradas (valores negativos) aparecem em vermelho
+function highlightWithdrawals() {
+  for (const input of document.querySelectorAll(`input[data-key="${INVESTMENT[0]}"]`))
+    input.classList.toggle('neg', getAmount(INVESTMENT[0], input.dataset.month) < 0);
 }
 
 function updateMonthTotals(monthTotals) {
@@ -243,11 +249,13 @@ function updateSummary(monthTotals, filledTotals) {
 }
 
 function updateBarChart(monthTotals) {
-  const highest = Math.max(1, ...monthTotals.flatMap(month => [month.income, month.spent, month.invested]));
+  const highest = Math.max(1, ...monthTotals.flatMap(month => [month.income, month.spent, Math.abs(month.invested)]));
   const buildBar = (value, cssClass, label) =>
     `<i class="${cssClass}" style="height:${Math.max(0, value) / highest * 100}%" title="${label}: ${formatMoney(value)}"></i>`;
   $('chart').innerHTML = monthTotals.map((totals, month) => `<div class="month">
-    <div class="bars">${buildBar(totals.income, 'in', 'Receitas')}${buildBar(totals.spent, 'out', 'Gastos')}${buildBar(totals.invested, 'res', 'Investimentos')}</div>
+    <div class="bars">${buildBar(totals.income, 'in', 'Receitas')}${buildBar(totals.spent, 'out', 'Gastos')}${totals.invested < 0
+      ? buildBar(-totals.invested, 'withdrawal', 'Retirada de investimentos')
+      : buildBar(totals.invested, 'res', 'Investimentos')}</div>
     <small>${MONTH_SHORT[month]}</small>
   </div>`).join('');
 }
@@ -266,6 +274,7 @@ function updateScreen() {
   const filledMonths = MONTH_SHORT.map((_, month) => month).filter(isCounted);
 
   updateMonthTotals(monthTotals);
+  highlightWithdrawals();
   updateNetWorthVariation();
   updateRowAverages();
   updateSummary(monthTotals, filledMonths.map(month => monthTotals[month]));

@@ -305,3 +305,7 @@ thead th { padding: 6px 4px; text-align: center; vertical-align: middle; }
 .skip:has(input:focus-visible) { outline: 2px solid var(--focus); }
 .skip:has(input:checked) { border-color: var(--chart-spending); background: var(--chart-spending); color: #fff; }
 #monthly td.skipped { opacity: .4; }
+
+/* ---------- Retiradas de investimentos ---------- */
+td input.neg { color: var(--negative); }
+.withdrawal { background: var(--negative); }
