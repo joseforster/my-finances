@@ -285,3 +285,23 @@ tr[class] td { background-color: var(--row, var(--card-background)); }
   text-align: right;
 }
 #highlight small { color: var(--text-muted); }
+
+/* ---------- Meses desconsiderados ---------- */
+thead th { padding: 6px 4px; text-align: center; vertical-align: middle; }
+.skip {
+  position: relative;
+  display: block;
+  width: max-content;
+  margin: 4px auto 0;
+  padding: 1px 10px;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  font-size: 11px;
+  font-weight: 400;
+  cursor: pointer;
+}
+.skip input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.skip:hover { border-color: var(--text-muted); }
+.skip:has(input:focus-visible) { outline: 2px solid var(--focus); }
+.skip:has(input:checked) { border-color: var(--chart-spending); background: var(--chart-spending); color: #fff; }
+#monthly td.skipped { opacity: .4; }

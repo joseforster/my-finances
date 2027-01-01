@@ -73,6 +73,9 @@ function getMonthTotals(month, year = selectedYear()) {
   return { spent, income, balance: income - spent, invested: getAmount(INVESTMENT[0], month, year) };
 }
 
+// Meses marcados ficam fora das somas e médias de gastos e receitas
+const isSkipped = (month, year = selectedYear()) => getValue('skip', month, year) === '1';
+
 // ---------- Salvamento no servidor ----------
 const hasPendingChanges = () => Object.keys(pendingChanges).length > 0;
 
@@ -124,14 +127,18 @@ const buildTotalRow = (id, label, type = '') => `<tr class="total ${type}">
   <th>${label}</th>${buildMonthCells(month => `<td id="${id}${month}"></td>`)}
 </tr>`;
 
-const buildHeader = () => `<thead><tr><th></th>${buildMonthCells(month => `<th>${MONTH_SHORT[month]}</th>`)}</tr></thead>`;
+const buildSkipBox = month =>
+  `<label class="skip" title="Desconsiderar este mês"><input type="checkbox" data-skip="${month}">ignorar</label>`;
+
+const buildHeader = (withSkipBoxes = false) => `<thead><tr><th></th>${buildMonthCells(month =>
+  `<th>${MONTH_SHORT[month]}${withSkipBoxes ? buildSkipBox(month) : ''}</th>`)}</tr></thead>`;
 
 function buildTables() {
   $('app').innerHTML = `
-    <div class="split">
+    <div class="split" id="monthly">
       <div class="box">
         <div class="title"><h2>Mês a mês</h2></div>
-        <table>${buildHeader()}<tbody>${MONTHLY_ROWS.map(buildInputRow).join('')}</tbody></table>
+        <table>${buildHeader(true)}<tbody>${MONTHLY_ROWS.map(buildInputRow).join('')}</tbody></table>
       </div>
       <div class="box">
         <table><tbody>
@@ -187,11 +194,11 @@ function updateNetWorthVariation() {
   });
 }
 
-// Média de cada linha, contando só as células preenchidas
+// Média de cada linha, contando só as células preenchidas e não ignoradas
 function updateRowAverages() {
   for (const [key] of MONTHLY_ROWS) {
     const amounts = MONTH_SHORT.map((_, month) => month)
-      .filter(month => getValue(key, month))
+      .filter(month => getValue(key, month) && !isSkipped(month))
       .map(month => getAmount(key, month));
     $('avg-' + key).textContent = amounts.length ? `(${formatMoney(average(amounts))})` : '';
   }
@@ -229,7 +236,7 @@ function updateSummary(monthTotals, filledTotals) {
     ['Média de gastos', average(filledTotals.map(month => month.spent))],
     ['Média de receitas', averageIncome],
     ['Média de saldo', averageBalance, percentTag(averageBalance, averageIncome)],
-    ['Investimentos', sum(monthTotals.map(month => month.invested))]
+    ['Investimentos', sum(monthTotals.filter((_, month) => !isSkipped(month)).map(totals => totals.invested))]
   ];
   $('summary').innerHTML = cards.map(([label, value, extra = '']) =>
     `<div class="stat">${label}<b class="${value < 0 ? 'neg' : ''}">${formatMoney(value)}${extra}</b></div>`).join('') + buildEmergencyCard() + buildYieldCard();
@@ -245,14 +252,24 @@ function updateBarChart(monthTotals) {
   </div>`).join('');
 }
 
+// Deixa apagadas as colunas desconsideradas
+function updateSkippedColumns() {
+  MONTH_SHORT.forEach((_, month) => {
+    for (const cell of document.querySelectorAll(`#monthly tr > :nth-child(${month + 2})`))
+      cell.classList.toggle('skipped', isSkipped(month));
+  });
+}
+
 function updateScreen() {
   const monthTotals = MONTH_SHORT.map((_, month) => getMonthTotals(month));
-  const hasMovement = totals => totals.spent || totals.income;
+  const isCounted = month => !isSkipped(month) && (monthTotals[month].spent || monthTotals[month].income);
+  const filledMonths = MONTH_SHORT.map((_, month) => month).filter(isCounted);
 
   updateMonthTotals(monthTotals);
   updateNetWorthVariation();
   updateRowAverages();
-  updateSummary(monthTotals, monthTotals.filter(hasMovement));
+  updateSummary(monthTotals, filledMonths.map(month => monthTotals[month]));
+  updateSkippedColumns();
   updateBarChart(monthTotals);
   updateForecasts();
 }
@@ -269,7 +286,7 @@ function collectHistory() {
       if (getValue(NET_WORTH[0], month, year))
         netWorthHistory.push([monthIndex, getAmount(NET_WORTH[0], month, year)]);
       const totals = getMonthTotals(month, year);
-      if (totals.income && monthIndex <= currentMonthIndex) pastMonths.push(totals);
+      if (totals.income && monthIndex <= currentMonthIndex && !isSkipped(month, year)) pastMonths.push(totals);
     });
 
   return { netWorthHistory, pastMonths };
@@ -400,6 +417,8 @@ function fillFields() {
   for (const field of SETTING_FIELDS) $(field).value = getSetting(field);
   for (const input of document.querySelectorAll('input[data-key]'))
     input.value = formatInput(getValue(input.dataset.key, input.dataset.month));
+  for (const checkbox of document.querySelectorAll('input[data-skip]'))
+    checkbox.checked = isSkipped(checkbox.dataset.skip);
   updateScreen();
 }
 
@@ -425,7 +444,10 @@ function pasteFromSpreadsheet(event) {
 function setUpTableEvents() {
   const tables = $('app');
   tables.addEventListener('input', ({ target }) => {
-    setValue(target.dataset.key, target.dataset.month, target.value);
+    if (target.dataset.skip !== undefined)
+      setValue('skip', target.dataset.skip, target.checked ? '1' : '');
+    else
+      setValue(target.dataset.key, target.dataset.month, target.value);
     saveChanges();
     updateScreen();
   });
